@@ -196,6 +196,18 @@ func sameVersion(first savedVariableVersion, firstExists bool, second savedVaria
 	return firstExists == secondExists && (!firstExists || first.hash == second.hash)
 }
 
+func hashAndClose(reader io.ReadCloser) ([32]byte, error) {
+	hash := sha256.New()
+	_, readErr := io.Copy(hash, reader)
+	closeErr := reader.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return [32]byte{}, err
+	}
+	var sum [32]byte
+	copy(sum[:], hash.Sum(nil))
+	return sum, nil
+}
+
 func savedVariableVersionsOnDisk(root string, maxFileSize int64) (map[string]savedVariableVersion, error) {
 	return savedVariableVersionsOnDiskWithExclusions(root, maxFileSize, syncExclusions{})
 }
@@ -235,14 +247,10 @@ func savedVariableVersionsOnDiskWithExclusions(root string, maxFileSize int64, e
 		if err != nil {
 			return err
 		}
-		hash := sha256.New()
-		_, readErr := io.Copy(hash, file)
-		closeErr := file.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
+		sum, err := hashAndClose(file)
+		if err != nil {
 			return err
 		}
-		var sum [32]byte
-		copy(sum[:], hash.Sum(nil))
 		files[relative] = savedVariableVersion{hash: sum, modified: info.ModTime()}
 		return nil
 	})
@@ -289,14 +297,10 @@ func savedVariableVersionsInCommitWithExclusions(commit *object.Commit, maxFileS
 		if err != nil {
 			return nil, err
 		}
-		hash := sha256.New()
-		_, readErr := io.Copy(hash, reader)
-		closeErr := reader.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
+		sum, err := hashAndClose(reader)
+		if err != nil {
 			return nil, err
 		}
-		var sum [32]byte
-		copy(sum[:], hash.Sum(nil))
 		versions[filepath.ToSlash(file.Name)] = savedVariableVersion{hash: sum}
 	}
 	return versions, nil
