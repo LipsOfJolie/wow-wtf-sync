@@ -37,6 +37,10 @@ type uiText struct {
 	repositoryConnecting    string
 	repositoryError         string
 	pullDownloading         string
+	downloadProgress        string
+	downloadProgressUnknown string
+	uploadProgress          string
+	uploadProgressUnknown   string
 	pullError               string
 	gameUpdating            string
 	gameCopyError           string
@@ -64,22 +68,26 @@ type uiText struct {
 	autostart               string
 	autostartError          string
 	autoSyncChecking        string
+	manualWaiting           string
 	copyStatusButton        string
 	invalidRepoURL          string
 	pullWhileGameOpen       string
 	localChangesPullBlocked string
-	pullConflict            string
 	syncChoiceTitle         string
 	syncChoicePrompt        string
 	cancelButton            string
-	pullConfirmTitle        string
-	pullConfirmation        string
 	openBackups             string
 	restoreBackup           string
 	backupOpenError         string
 	backupSelectError       string
 	backupRestoreConfirm    string
 	backupRestoreSuccess    string
+	excludeFilesButton      string
+	excludeFilesTitle       string
+	excludeFilesDescription string
+	saveExclusions          string
+	ignoreBak               string
+	noLargeFiles            string
 }
 
 func textForLanguage(language string) uiText {
@@ -119,6 +127,10 @@ func textForLanguage(language string) uiText {
 			repositoryConnecting:    "⏳ Подключение к GitHub репозиторию...",
 			repositoryError:         "❌ Ошибка репозитория: ",
 			pullDownloading:         "⏳ Скачивание изменений с GitHub...",
+			downloadProgress:        "Скачано %s из %s — скорость %s/с",
+			downloadProgressUnknown: "Скачано %s — скорость %s/с (общий размер неизвестен)",
+			uploadProgress:          "Загружено %s из %s — скорость %s/с",
+			uploadProgressUnknown:   "Загружено %s — скорость %s/с (общий размер неизвестен)",
 			pullError:               "❌ Ошибка Pull: ",
 			gameUpdating:            "⏳ Обновление файлов в папке игры...",
 			gameCopyError:           "❌ Ошибка копирования в игру: ",
@@ -146,22 +158,26 @@ func textForLanguage(language string) uiText {
 			autostart:               "Запускать приложение при входе в Windows",
 			autostartError:          "❌ Не удалось изменить автозапуск: ",
 			autoSyncChecking:        "Проверка данных для автосинхронизации...",
+			manualWaiting:           "Останавливаем фоновую проверку и запускаем ручную синхронизацию...",
 			copyStatusButton:        "Копировать сообщение",
 			invalidRepoURL:          "❌ Разрешены только HTTPS-ссылки на github.com с адресом вида /владелец/репозиторий.",
 			pullWhileGameOpen:       "❌ Закройте wow.exe перед скачиванием данных.",
 			localChangesPullBlocked: "❌ Pull остановлен: в локальной Git-копии есть незакоммиченные изменения. Сначала сохраните или разрешите их вручную. ",
-			pullConflict:            "⚠️ Ветки разошлись; данные не изменены. Безопасно объедините версии в GitHub Desktop, затем повторите Pull.",
 			syncChoiceTitle:         "Выберите направление синхронизации",
 			syncChoicePrompt:        "В разных файлах обнаружены более новые версии с обеих сторон. Сравните версии и выберите, куда отправить данные.",
 			cancelButton:            "Отмена",
-			pullConfirmTitle:        "Заменить файлы выбранной папки?",
-			pullConfirmation:        "Содержимое выбранной папки отличается от GitHub. Перед Pull будет создан резервный архив всей папки; отсутствующие в GitHub отслеживаемые файлы будут удалены. Продолжить?",
 			openBackups:             "Открыть папку резервных копий",
 			restoreBackup:           "Восстановить резервную копию...",
 			backupOpenError:         "❌ Не удалось открыть папку резервных копий: ",
 			backupSelectError:       "❌ Не удалось выбрать резервную копию: ",
 			backupRestoreConfirm:    "Перед восстановлением будет создан резервный архив текущей выбранной папки. Продолжить восстановление выбранного архива?",
 			backupRestoreSuccess:    "✅ Резервная копия восстановлена.",
+			excludeFilesButton:      "Исключения...",
+			excludeFilesTitle:       "Исключения синхронизации",
+			excludeFilesDescription: "Выберите большие файлы, которые нужно оставить только на этом компьютере.",
+			saveExclusions:          "Сохранить исключения",
+			ignoreBak:               "Игнорировать все файлы .bak",
+			noLargeFiles:            "Файлов больше 5 МБ в выбранной папке не найдено.",
 		}
 	}
 
@@ -200,6 +216,10 @@ func textForLanguage(language string) uiText {
 		repositoryConnecting:    "⏳ Connecting to the GitHub repository...",
 		repositoryError:         "❌ Repository error: ",
 		pullDownloading:         "⏳ Downloading changes from GitHub...",
+		downloadProgress:        "Downloaded %s of %s — speed %s/s",
+		downloadProgressUnknown: "Downloaded %s — speed %s/s (total size unknown)",
+		uploadProgress:          "Uploaded %s of %s — speed %s/s",
+		uploadProgressUnknown:   "Uploaded %s — speed %s/s (total size unknown)",
 		pullError:               "❌ Pull error: ",
 		gameUpdating:            "⏳ Updating files in the game folder...",
 		gameCopyError:           "❌ Could not copy files to the game: ",
@@ -227,22 +247,26 @@ func textForLanguage(language string) uiText {
 		autostart:               "Start application when signing in to Windows",
 		autostartError:          "❌ Could not update Windows startup: ",
 		autoSyncChecking:        "Checking data for automatic synchronization...",
+		manualWaiting:           "Stopping the background check and starting manual synchronization...",
 		copyStatusButton:        "Copy message",
 		invalidRepoURL:          "❌ Only HTTPS GitHub repository URLs in /owner/repository format are allowed.",
 		pullWhileGameOpen:       "❌ Close wow.exe before pulling data.",
 		localChangesPullBlocked: "❌ Pull stopped: the local Git working copy has uncommitted changes. Save or resolve them manually first. ",
-		pullConflict:            "⚠️ The branches have diverged; no data was changed. Safely reconcile the versions in GitHub Desktop, then retry Pull.",
 		syncChoiceTitle:         "Choose synchronization direction",
 		syncChoicePrompt:        "Different files have newer versions on both sides. Compare the versions and choose where to synchronize.",
 		cancelButton:            "Cancel",
-		pullConfirmTitle:        "Replace files in the selected folder?",
-		pullConfirmation:        "The selected folder differs from GitHub. A backup of the entire folder will be created before Pull; tracked files removed from GitHub will be deleted locally. Continue?",
 		openBackups:             "Open backup folder",
 		restoreBackup:           "Restore a backup...",
 		backupOpenError:         "❌ Could not open the backup folder: ",
 		backupSelectError:       "❌ Could not select a backup: ",
 		backupRestoreConfirm:    "A backup of the current selected folder will be created before restoring. Continue with the selected archive?",
 		backupRestoreSuccess:    "✅ Backup restored.",
+		excludeFilesButton:      "Exclusions...",
+		excludeFilesTitle:       "Synchronization exclusions",
+		excludeFilesDescription: "Select large files to keep only on this computer.",
+		saveExclusions:          "Save exclusions",
+		ignoreBak:               "Ignore all .bak files",
+		noLargeFiles:            "No files larger than 5 MB were found in the selected folder.",
 	}
 }
 

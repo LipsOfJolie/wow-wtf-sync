@@ -27,7 +27,7 @@ func TestAutomaticSavedVariablesAction(t *testing.T) {
 		want        automaticSyncAction
 	}{
 		{
-			name:        "matching hashes need no sync",
+			name:        "matching hashes bootstrap the shared timestamp",
 			baseExists:  true,
 			baseBody:    "same",
 			localExists: true,
@@ -35,7 +35,7 @@ func TestAutomaticSavedVariablesAction(t *testing.T) {
 			localTime:   time.Unix(1_600_000_000, 0),
 			cloudBody:   "same",
 			cloudTime:   time.Unix(1_700_000_000, 0),
-			want:        autoSyncAlreadySynced,
+			want:        autoSyncPush,
 		},
 		{
 			name:        "newer local file is pushed",
@@ -127,6 +127,57 @@ func TestAutomaticSavedVariablesAction(t *testing.T) {
 			}
 			if action != tt.want {
 				t.Errorf("automaticSavedVariablesAction() = %q, want %q", action, tt.want)
+			}
+		})
+	}
+}
+
+func TestAutomaticSavedVariablesActionPrefersSyncTimestamp(t *testing.T) {
+	tests := []struct {
+		name      string
+		localTime time.Time
+		cloudTime time.Time
+		want      automaticSyncAction
+	}{
+		{
+			name:      "newer local timestamp pushes despite file-level conflict",
+			localTime: time.Date(2026, 12, 14, 4, 2, 0, 0, time.UTC),
+			cloudTime: time.Date(2026, 12, 14, 4, 1, 0, 0, time.UTC),
+			want:      autoSyncPush,
+		},
+		{
+			name:      "newer cloud timestamp pulls despite file-level conflict",
+			localTime: time.Date(2026, 12, 14, 4, 1, 0, 0, time.UTC),
+			cloudTime: time.Date(2026, 12, 14, 4, 2, 0, 0, time.UTC),
+			want:      autoSyncPull,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repoPath := t.TempDir()
+			base := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+			repo := initSavedVariablesRepository(t, repoPath, syncTestFile, "base", base)
+			baseHead, err := repo.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cloudStamp := formatSyncTimestamp(tt.cloudTime) + "\n"
+			commitSyncTestFile(t, repo, repoPath, syncTimestampFileName, cloudStamp, tt.cloudTime)
+			updateRemoteTrackingRef(t, repo)
+			resetLocalRepositoryTo(t, repo, baseHead.Hash())
+
+			gamePath := t.TempDir()
+			writeSyncTestFile(t, gamePath, syncTestFile, "local edit", tt.localTime)
+			if err := writeSyncTimestamp(gamePath, tt.localTime); err != nil {
+				t.Fatal(err)
+			}
+			action, err := automaticSavedVariablesAction(gamePath, repoPath, 80*1024*1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action != tt.want {
+				t.Fatalf("automaticSavedVariablesAction() = %q, want %q", action, tt.want)
 			}
 		})
 	}

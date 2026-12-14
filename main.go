@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -23,20 +26,37 @@ import (
 )
 
 type Config struct {
-	GamePath       string `json:"game_path"`
-	RepoURL        string `json:"repo_url"`
-	GitHubToken    string `json:"github_token"`
-	StartMinimized bool   `json:"start_minimized"`
-	AutoSync       bool   `json:"auto_sync"`
-	Autostart      bool   `json:"autostart"`
-	LastSyncTime   string `json:"last_sync_time,omitempty"`
-	LastSyncStatus string `json:"last_sync_status,omitempty"`
+	GamePath       string   `json:"game_path"`
+	RepoURL        string   `json:"repo_url"`
+	GitHubToken    string   `json:"github_token"`
+	StartMinimized bool     `json:"start_minimized"`
+	AutoSync       bool     `json:"auto_sync"`
+	Autostart      bool     `json:"autostart"`
+	LastSyncTime   string   `json:"last_sync_time,omitempty"`
+	LastSyncStatus string   `json:"last_sync_status,omitempty"`
+	ExcludedFiles  []string `json:"excluded_files,omitempty"`
+	IgnoreBak      bool     `json:"ignore_bak,omitempty"`
 }
 
 const ConfigFileName = "config.json"
 const LocalRepoFolder = "local_repo"
 const MaxFolderSizeMB = 150
 const MaxPushFileSizeMB = 80
+const LargeFileThresholdMB = 5
+
+func formatDataSize(bytes int64) string {
+	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB"}
+	size := float64(bytes)
+	unit := 0
+	for size >= 1024 && unit < len(units)-1 {
+		size /= 1024
+		unit++
+	}
+	if unit == 0 {
+		return fmt.Sprintf("%.0f %s", size, units[unit])
+	}
+	return fmt.Sprintf("%.1f %s", size, units[unit])
+}
 
 //go:embed icon.png
 var windowIconPNG []byte
@@ -48,7 +68,7 @@ func main() {
 	myApp.SetIcon(windowIcon)
 	myWindow := myApp.NewWindow("WoWWTFSync")
 	myWindow.SetIcon(windowIcon)
-	myWindow.Resize(fyne.NewSize(600, 560))
+	myWindow.Resize(fyne.NewSize(600, 620))
 
 	config, err := loadConfig()
 	configLoadError := err
@@ -63,6 +83,26 @@ func main() {
 
 	var configMu sync.Mutex
 	var operationMu sync.Mutex
+	var manualOperationPending atomic.Bool
+	var backgroundCancelMu sync.Mutex
+	var cancelBackgroundOperation context.CancelFunc
+	cancelBackground := func() {
+		backgroundCancelMu.Lock()
+		if cancelBackgroundOperation != nil {
+			cancelBackgroundOperation()
+		}
+		backgroundCancelMu.Unlock()
+	}
+	setBackgroundCancel := func(cancel context.CancelFunc) {
+		backgroundCancelMu.Lock()
+		cancelBackgroundOperation = cancel
+		backgroundCancelMu.Unlock()
+	}
+	clearBackgroundCancel := func() {
+		backgroundCancelMu.Lock()
+		cancelBackgroundOperation = nil
+		backgroundCancelMu.Unlock()
+	}
 	getConfig := func() Config {
 		configMu.Lock()
 		defer configMu.Unlock()
@@ -93,6 +133,8 @@ func main() {
 	})
 	progressBar := widget.NewProgressBar()
 	progressBar.Hide()
+	progressBarInfinite := widget.NewProgressBarInfinite()
+	progressBarInfinite.Hide()
 
 	setStatus := func(status string) {
 		fyne.Do(func() {
@@ -103,10 +145,22 @@ func main() {
 	setProgress := func(value float64, visible bool) {
 		fyne.Do(func() {
 			if visible {
+				progressBarInfinite.Hide()
 				progressBar.Show()
 				progressBar.SetValue(value)
 			} else {
 				progressBar.Hide()
+				progressBarInfinite.Hide()
+			}
+		})
+	}
+	setProgressIndeterminate := func(visible bool) {
+		fyne.Do(func() {
+			if visible {
+				progressBar.Hide()
+				progressBarInfinite.Show()
+			} else {
+				progressBarInfinite.Hide()
 			}
 		})
 	}
@@ -173,12 +227,13 @@ func main() {
 	}
 
 	// All repository operations use the same lock because the worktree is shared.
-	runPush := func(cfg Config) error {
+	runPush := func(ctx context.Context, cfg Config, force bool) error {
 		if cfg.GamePath == "" || cfg.RepoURL == "" || cfg.GitHubToken == "" {
 			return errors.New(text.fieldsRequired)
 		}
 		maxFileSize := int64(MaxPushFileSizeMB) * 1024 * 1024
-		sizeBytes, oversizedFiles, err := savedVariablesFileSizes(cfg.GamePath, maxFileSize)
+		exclusions := syncExclusions{Paths: cfg.ExcludedFiles, IgnoreBak: cfg.IgnoreBak}
+		sizeBytes, oversizedFiles, err := savedVariablesFileSizesWithExclusions(cfg.GamePath, maxFileSize, exclusions)
 		if err != nil {
 			return fmt.Errorf("%s%w", text.gameReadError, err)
 		}
@@ -193,73 +248,132 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		if _, err := GetRepository(localRepoPath, cfg.RepoURL, cfg.GitHubToken); err != nil {
+		if _, err := GetRepositoryContext(ctx, localRepoPath, cfg.RepoURL, cfg.GitHubToken); err != nil {
 			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		selectedPaths, err := listSavedVariablesFiles(cfg.GamePath)
+		localRepoPath, err = getLocalRepoPath()
+		if err != nil {
+			return fmt.Errorf("%s%w", text.repositoryError, err)
+		}
+		selectedPaths, err := listSavedVariablesFilesWithExclusions(cfg.GamePath, exclusions)
 		if err != nil {
 			return fmt.Errorf("%s%w", text.gameReadError, err)
 		}
-		if err := copySavedVariablesFiles(cfg.GamePath, localRepoPath, maxFileSize); err != nil {
+		if err := copySavedVariablesFilesWithExclusions(cfg.GamePath, localRepoPath, maxFileSize, exclusions); err != nil {
 			return fmt.Errorf("%s%w", text.gameReadError, err)
 		}
-		if err := removeTrackedFilesMissingFromSource(cfg.GamePath, localRepoPath, maxFileSize); err != nil {
+		if err := removeTrackedFilesMissingFromSourceWithExclusions(cfg.GamePath, localRepoPath, maxFileSize, exclusions); err != nil {
 			return fmt.Errorf("%s%w", text.gameReadError, err)
 		}
-		if err := GitPush(localRepoPath, cfg.GitHubToken, "Synchronize selected folder from WoWWTFSync", selectedPaths); err != nil {
+		syncTimestamp := time.Now().UTC()
+		if err := writeSyncTimestamp(localRepoPath, syncTimestamp); err != nil {
+			return fmt.Errorf("%s%w", text.repositoryError, err)
+		}
+		selectedPaths = append(selectedPaths, syncTimestampFileName)
+		ctx = withGitUploadProgress(ctx, func(progress GitUploadProgress) {
+			status := fmt.Sprintf(
+				text.uploadProgress,
+				formatDataSize(progress.Uploaded),
+				formatDataSize(progress.Total),
+				formatDataSize(progress.BytesPerSecond),
+			)
+			if progress.Total <= 0 {
+				status = fmt.Sprintf(text.uploadProgressUnknown, formatDataSize(progress.Uploaded), formatDataSize(progress.BytesPerSecond))
+				setProgressIndeterminate(true)
+			} else {
+				setProgress(float64(progress.Uploaded)/float64(progress.Total), true)
+			}
+			setStatus(status)
+		})
+		if err := GitPushContextWithExclusions(ctx, localRepoPath, cfg.GitHubToken, "Synchronize selected folder from WoWWTFSync", selectedPaths, force, exclusions); err != nil {
 			return fmt.Errorf("%s%w", text.pushError, err)
+		}
+		if err := writeSyncTimestamp(cfg.GamePath, syncTimestamp); err != nil {
+			return fmt.Errorf("%s%w", text.gameReadError, err)
 		}
 		return nil
 	}
 
-	runPull := func(cfg Config, confirmOverwrite, allowDiverged bool) error {
+	runPull := func(ctx context.Context, cfg Config, force bool) error {
 		if cfg.GamePath == "" || cfg.RepoURL == "" || cfg.GitHubToken == "" {
 			return errors.New(text.fieldsRequired)
 		}
+		ctx = withGitDownloadProgress(ctx, func(progress GitDownloadProgress) {
+			status := fmt.Sprintf(
+				text.downloadProgress,
+				formatDataSize(progress.Downloaded),
+				formatDataSize(progress.Total),
+				formatDataSize(progress.BytesPerSecond),
+			)
+			if progress.Total <= 0 {
+				status = fmt.Sprintf(
+					text.downloadProgressUnknown,
+					formatDataSize(progress.Downloaded),
+					formatDataSize(progress.BytesPerSecond),
+				)
+				setProgressIndeterminate(true)
+			} else {
+				setProgress(float64(progress.Downloaded)/float64(progress.Total), true)
+			}
+			setStatus(status)
+		})
 		if err := requireGameStopped(isGameRunning); err != nil {
 			return fmt.Errorf("%s%w", text.pullWhileGameOpen, err)
 		}
+		setStatus(text.repositoryConnecting)
+		setProgressIndeterminate(true)
 		localRepoPath, err := getLocalRepoPath()
 		if err != nil {
 			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		if _, err := GetRepository(localRepoPath, cfg.RepoURL, cfg.GitHubToken); err != nil {
+		if _, err := GetRepositoryContext(ctx, localRepoPath, cfg.RepoURL, cfg.GitHubToken); err != nil {
 			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		if err := ensureCleanWorktree(localRepoPath); err != nil {
-			return fmt.Errorf("%s%w", text.localChangesPullBlocked, err)
-		}
-		repoStatus, err := CheckRepoStatus(localRepoPath, cfg.GitHubToken)
+		localRepoPath, err = getLocalRepoPath()
 		if err != nil {
-			return fmt.Errorf("%s%w", text.compareError, err)
+			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		if !allowDiverged && (repoStatus == RepoStatusConflict || repoStatus == RepoStatusLocalNewer) {
-			return errors.New(text.pullConflict)
-		}
-		gameMatchesRepo, err := savedVariablesDirectoriesHaveSameContents(cfg.GamePath, localRepoPath, int64(MaxPushFileSizeMB)*1024*1024)
-		if err != nil {
-			return fmt.Errorf("%s%w", text.checkGameFilesError, err)
-		}
-		if !gameMatchesRepo && !confirmOverwrite {
-			return errPullConfirmationRequired
+		if !force {
+			if err := ensureCleanWorktree(localRepoPath); err != nil {
+				return fmt.Errorf("%s%w", text.localChangesPullBlocked, err)
+			}
 		}
 		if err := requireGameStopped(isGameRunning); err != nil {
 			return fmt.Errorf("%s%w", text.pullWhileGameOpen, err)
 		}
+		setStatus(text.backupCreating)
 		if _, err := CreateBackup(cfg.GamePath); err != nil {
 			return fmt.Errorf("%s%w", text.backupWarning, err)
 		}
-		previousPaths, err := trackedRepositoryFiles(localRepoPath, int64(MaxPushFileSizeMB)*1024*1024)
+		exclusions := syncExclusions{Paths: cfg.ExcludedFiles, IgnoreBak: cfg.IgnoreBak}
+		previousPaths, err := trackedRepositoryFilesWithExclusions(localRepoPath, int64(MaxPushFileSizeMB)*1024*1024, exclusions)
 		if err != nil {
 			return fmt.Errorf("%s%w", text.repositoryError, err)
 		}
-		if err := GitPull(localRepoPath, cfg.GitHubToken); err != nil {
+		setStatus(text.pullDownloading)
+		setProgress(0, true)
+		if err := GitPullContext(ctx, localRepoPath, cfg.GitHubToken, force); err != nil {
 			return fmt.Errorf("%s%w", text.pullError, err)
 		}
-		if err := copyTrackedSavedVariables(localRepoPath, cfg.GamePath, int64(MaxPushFileSizeMB)*1024*1024); err != nil {
+		setStatus(text.gameUpdating)
+		setProgressIndeterminate(true)
+		if err := copyTrackedSavedVariablesWithExclusions(localRepoPath, cfg.GamePath, int64(MaxPushFileSizeMB)*1024*1024, exclusions); err != nil {
 			return fmt.Errorf("%s%w", text.gameCopyError, err)
 		}
-		if err := removeTrackedFilesDeletedFromRepository(cfg.GamePath, localRepoPath, previousPaths, int64(MaxPushFileSizeMB)*1024*1024); err != nil {
+		if err := removeTrackedFilesDeletedFromRepositoryWithExclusions(cfg.GamePath, localRepoPath, previousPaths, int64(MaxPushFileSizeMB)*1024*1024, exclusions); err != nil {
+			return fmt.Errorf("%s%w", text.gameCopyError, err)
+		}
+		timestamp, found, err := readRepositoryHeadSyncTimestamp(localRepoPath)
+		if err != nil {
+			return fmt.Errorf("%s%w", text.repositoryError, err)
+		}
+		if !found {
+			timestamp = time.Now().UTC()
+		}
+		if err := writeSyncTimestamp(localRepoPath, timestamp); err != nil {
+			return fmt.Errorf("%s%w", text.repositoryError, err)
+		}
+		if err := writeSyncTimestamp(cfg.GamePath, timestamp); err != nil {
 			return fmt.Errorf("%s%w", text.gameCopyError, err)
 		}
 		return nil
@@ -267,6 +381,9 @@ func main() {
 
 	var runAutomaticSync func()
 	runAutomaticSync = func() {
+		if manualOperationPending.Load() {
+			return
+		}
 		cfg := getConfig()
 		if cfg.GamePath == "" || cfg.RepoURL == "" || cfg.GitHubToken == "" {
 			setStatus(text.fieldsRequired)
@@ -275,6 +392,15 @@ func main() {
 
 		operationMu.Lock()
 		defer operationMu.Unlock()
+		if manualOperationPending.Load() {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		setBackgroundCancel(cancel)
+		defer func() {
+			cancel()
+			clearBackgroundCancel()
+		}()
 		setProgress(0.2, true)
 		defer setProgress(0, false)
 
@@ -283,15 +409,18 @@ func main() {
 			persistSyncResult("auto", fmt.Errorf("%s%w", text.repositoryError, err))
 			return
 		}
-		_, err = getRepositoryStatusWithRetries(
+		_, err = getRepositoryStatusWithRetriesContext(
+			ctx,
 			localRepoPath,
 			cfg.RepoURL,
 			cfg.GitHubToken,
 			gitStartupAttempts,
 			gitStartupRetryInterval,
-			waitForRetry,
 		)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && manualOperationPending.Load() {
+				return
+			}
 			var repositoryErr *repositoryStatusError
 			if errors.As(err, &repositoryErr) && repositoryErr.stage == "repository" {
 				if isRepositoryTimeout(err) {
@@ -318,7 +447,17 @@ func main() {
 			persistSyncResult("auto", fmt.Errorf("%s%w", text.compareError, err))
 			return
 		}
-		action, err := automaticSavedVariablesAction(cfg.GamePath, localRepoPath, int64(MaxPushFileSizeMB)*1024*1024)
+		localRepoPath, err = getLocalRepoPath()
+		if err != nil {
+			persistSyncResult("auto", fmt.Errorf("%s%w", text.repositoryError, err))
+			return
+		}
+		action, err := automaticSavedVariablesActionWithExclusions(
+			cfg.GamePath,
+			localRepoPath,
+			int64(MaxPushFileSizeMB)*1024*1024,
+			syncExclusions{Paths: cfg.ExcludedFiles, IgnoreBak: cfg.IgnoreBak},
+		)
 		if err != nil {
 			persistSyncResult("auto", fmt.Errorf("%s%w", text.checkGameFilesError, err))
 			return
@@ -328,7 +467,7 @@ func main() {
 		switch action {
 		case autoSyncPush:
 			setStatus(text.gameSyncing)
-			err = runPush(cfg)
+			err = runPush(ctx, cfg, false)
 			if err == nil {
 				persistSyncResult("push", nil)
 			} else {
@@ -336,7 +475,7 @@ func main() {
 			}
 		case autoSyncPull:
 			setStatus(text.backupCreating)
-			err = runPull(cfg, true, true)
+			err = runPull(ctx, cfg, false)
 			if err == nil {
 				persistSyncResult("pull", nil)
 			} else {
@@ -388,22 +527,38 @@ func main() {
 				return
 			}
 
+			if manualOperationPending.Load() {
+				return
+			}
 			operationMu.Lock()
+			if manualOperationPending.Load() {
+				operationMu.Unlock()
+				return
+			}
 			defer operationMu.Unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			setBackgroundCancel(cancel)
+			defer func() {
+				cancel()
+				clearBackgroundCancel()
+			}()
 			localRepoPath, err := getLocalRepoPath()
 			if err != nil {
 				setStatus(text.openRepoError + err.Error())
 				return
 			}
-			st, err := getRepositoryStatusWithRetries(
+			st, err := getRepositoryStatusWithRetriesContext(
+				ctx,
 				localRepoPath,
 				url,
 				token,
 				gitStartupAttempts,
 				gitStartupRetryInterval,
-				waitForRetry,
 			)
 			if err != nil {
+				if errors.Is(err, context.Canceled) && manualOperationPending.Load() {
+					return
+				}
 				var repositoryErr *repositoryStatusError
 				if errors.As(err, &repositoryErr) && repositoryErr.stage == "repository" {
 					if isRepositoryTimeout(err) {
@@ -548,12 +703,12 @@ func main() {
 			if busy {
 				pullBtn.Disable()
 				pushBtn.Disable()
-				progressBar.Show()
-				progressBar.SetValue(0.1)
+				progressBarInfinite.Show()
 			} else {
 				pullBtn.Enable()
 				pushBtn.Enable()
 				progressBar.Hide()
+				progressBarInfinite.Hide()
 			}
 		})
 	}
@@ -562,39 +717,26 @@ func main() {
 		if isRepositoryTimeout(err) {
 			time.AfterFunc(repositoryRetryInterval, func() { fyne.Do(refreshStatusAndConnection) })
 		}
+		manualOperationPending.Store(false)
 		setOperationBusy(false)
 	}
-	confirmedPull := func(cfg Config, allowDiverged bool) {
-		dialog.ShowConfirm(text.pullConfirmTitle, text.pullConfirmation, func(confirmed bool) {
-			if !confirmed {
-				setOperationBusy(false)
-				return
-			}
-			go func() {
-				operationMu.Lock()
-				err := runPull(cfg, true, allowDiverged)
-				operationMu.Unlock()
-				completeManualOperation("pull", err)
-			}()
-		}, myWindow)
-	}
-	var startManualOperation func(action string, allowDiverged bool)
-	startManualOperation = func(action string, allowDiverged bool) {
+	startManualOperation := func(action string) {
+		if !manualOperationPending.CompareAndSwap(false, true) {
+			return
+		}
+		cancelBackground()
 		setOperationBusy(true)
+		setStatus(text.manualWaiting)
 		go func() {
 			operationMu.Lock()
-			setProgress(0.2, true)
+			defer operationMu.Unlock()
 			cfg := getConfig()
+			ctx := context.Background()
 			var err error
 			if action == "pull" {
-				err = runPull(cfg, false, allowDiverged)
+				err = runPull(ctx, cfg, true)
 			} else {
-				err = runPush(cfg)
-			}
-			operationMu.Unlock()
-			if errors.Is(err, errPullConfirmationRequired) {
-				fyne.Do(func() { confirmedPull(cfg, allowDiverged) })
-				return
+				err = runPush(ctx, cfg, true)
 			}
 			completeManualOperation(action, err)
 		}()
@@ -603,11 +745,11 @@ func main() {
 		var choiceDialog *dialog.CustomDialog
 		pushChoice := widget.NewButton(text.pushButton, func() {
 			choiceDialog.Hide()
-			startManualOperation("push", false)
+			startManualOperation("push")
 		})
 		pullChoice := widget.NewButton(text.pullButton, func() {
 			choiceDialog.Hide()
-			startManualOperation("pull", true)
+			startManualOperation("pull")
 		})
 		content := container.NewVBox(
 			widget.NewLabel(text.syncChoicePrompt),
@@ -616,8 +758,8 @@ func main() {
 		choiceDialog = dialog.NewCustom(text.syncChoiceTitle, text.cancelButton, content, myWindow)
 		choiceDialog.Show()
 	}
-	pullBtn = widget.NewButton(text.pullButton, func() { startManualOperation("pull", false) })
-	pushBtn = widget.NewButton(text.pushButton, func() { startManualOperation("push", false) })
+	pullBtn = widget.NewButton(text.pullButton, func() { startManualOperation("pull") })
+	pushBtn = widget.NewButton(text.pushButton, func() { startManualOperation("push") })
 	openBackupsButton := widget.NewButton(text.openBackups, func() {
 		backupDir, err := getBackupDirectory()
 		if err == nil {
@@ -663,10 +805,84 @@ func main() {
 		fileDialog.SetFilter(storage.NewExtensionFileFilter([]string{".zip"}))
 		fileDialog.Show()
 	})
+	excludeFilesButton := widget.NewButton(text.excludeFilesButton, func() {
+		cfg := getConfig()
+		if cfg.GamePath == "" {
+			setStatus(text.fieldsRequired)
+			return
+		}
+		files, err := largeSyncFiles(cfg.GamePath, int64(LargeFileThresholdMB)*1024*1024)
+		if err != nil {
+			setStatus(text.gameReadError + err.Error())
+			return
+		}
+		options := make(map[string]bool, len(files)+len(cfg.ExcludedFiles))
+		for _, file := range files {
+			options[filepath.ToSlash(file.Path)] = false
+		}
+		for _, path := range cfg.ExcludedFiles {
+			options[filepath.ToSlash(path)] = true
+		}
+		paths := make([]string, 0, len(options))
+		for path := range options {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
 
-	showWindowItem := fyne.NewMenuItem(text.showWindow, myWindow.Show)
-	pushMenuItem := fyne.NewMenuItem(text.pushButton, func() { startManualOperation("push", false) })
-	pullMenuItem := fyne.NewMenuItem(text.pullButton, func() { startManualOperation("pull", false) })
+		checks := make(map[string]*widget.Check, len(paths))
+		items := []fyne.CanvasObject{
+			widget.NewLabel(text.excludeFilesDescription),
+		}
+		ignoreBakCheck := widget.NewCheck(text.ignoreBak, nil)
+		ignoreBakCheck.SetChecked(cfg.IgnoreBak)
+		items = append(items, ignoreBakCheck)
+		if len(paths) == 0 {
+			items = append(items, widget.NewLabel(text.noLargeFiles))
+		}
+		for _, path := range paths {
+			check := widget.NewCheck(filepath.Base(path), nil)
+			check.SetChecked(options[path])
+			checks[path] = check
+			items = append(items, check)
+		}
+		var customDialog *dialog.CustomDialog
+		saveButton := widget.NewButton(text.saveExclusions, func() {
+			excluded := make([]string, 0, len(checks))
+			for path, check := range checks {
+				if check.Checked {
+					excluded = append(excluded, path)
+				}
+			}
+			sort.Strings(excluded)
+			configMu.Lock()
+			previousFiles := config.ExcludedFiles
+			previousIgnoreBak := config.IgnoreBak
+			config.ExcludedFiles = excluded
+			config.IgnoreBak = ignoreBakCheck.Checked
+			saveErr := saveConfig(config)
+			if saveErr != nil {
+				config.ExcludedFiles = previousFiles
+				config.IgnoreBak = previousIgnoreBak
+			}
+			configMu.Unlock()
+			if saveErr != nil {
+				setStatus(text.saveError + saveErr.Error())
+				return
+			}
+			customDialog.Hide()
+			setStatus(text.settingsSaved)
+		})
+		content := container.NewBorder(nil, saveButton, nil, nil, container.NewVScroll(container.NewVBox(items...)))
+		customDialog = dialog.NewCustom(text.excludeFilesTitle, text.cancelButton, content, myWindow)
+		customDialog.Resize(fyne.NewSize(620, 520))
+		customDialog.Show()
+	})
+
+	showWindowItem := fyne.NewMenuItem(text.showWindow, func() {
+		fyne.Do(myWindow.Show)
+	})
+	pushMenuItem := fyne.NewMenuItem(text.pushButton, func() { startManualOperation("push") })
+	pullMenuItem := fyne.NewMenuItem(text.pullButton, func() { startManualOperation("pull") })
 	trayAutoSyncItem = fyne.NewMenuItem(autoSyncMenuLabel(config.AutoSync, text.autoSync), func() {
 		setAutoSyncEnabled(!getConfig().AutoSync)
 	})
@@ -753,9 +969,10 @@ func main() {
 		widget.NewSeparator(),
 		statusLabel,
 		copyStatusButton,
-		progressBar,
+		container.NewStack(progressBar, progressBarInfinite),
 		widget.NewSeparator(),
 		container.NewGridWithColumns(2, pullBtn, pushBtn),
+		excludeFilesButton,
 		container.NewGridWithColumns(2, openBackupsButton, restoreBackupButton),
 		widget.NewSeparator(),
 	)
@@ -831,5 +1048,9 @@ func getLocalRepoPath() (string, error) {
 	if err := os.MkdirAll(filepath.Dir(localRepoPath), 0700); err != nil {
 		return "", fmt.Errorf("не удалось создать папку данных приложения %q: %w", filepath.Dir(localRepoPath), err)
 	}
-	return localRepoPath, nil
+	activePath, err := resolveLocalRepositoryPath(localRepoPath)
+	if err != nil {
+		return "", fmt.Errorf("не удалось определить рабочую копию репозитория: %w", err)
+	}
+	return activePath, nil
 }

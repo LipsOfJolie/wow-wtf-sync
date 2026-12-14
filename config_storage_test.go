@@ -9,7 +9,11 @@ import (
 
 func TestConfigStorageEncryptsTokenField(t *testing.T) {
 	const token = "github-pat-that-must-not-be-plain"
-	data, err := marshalConfig(&Config{GitHubToken: token}, func(value string) (string, error) {
+	data, err := marshalConfig(&Config{
+		GitHubToken:   token,
+		ExcludedFiles: []string{"Realm/large.dat"},
+		IgnoreBak:     true,
+	}, func(value string) (string, error) {
 		return base64.StdEncoding.EncodeToString([]byte(value)), nil
 	})
 	if err != nil {
@@ -35,6 +39,9 @@ func TestConfigStorageEncryptsTokenField(t *testing.T) {
 	}
 	if config.GitHubToken != token {
 		t.Fatal("encrypted token did not round-trip")
+	}
+	if len(config.ExcludedFiles) != 1 || config.ExcludedFiles[0] != "Realm/large.dat" || !config.IgnoreBak {
+		t.Fatalf("exclusions did not round-trip: files=%v ignore_bak=%t", config.ExcludedFiles, config.IgnoreBak)
 	}
 }
 

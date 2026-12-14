@@ -15,8 +15,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-var errPullConfirmationRequired = errors.New("pull requires confirmation because selected folder differs")
-
 type OversizedFile struct {
 	Path string
 	Size int64
@@ -27,8 +25,45 @@ type savedVariableVersion struct {
 	modified time.Time
 }
 
+type syncExclusions struct {
+	Paths     []string
+	IgnoreBak bool
+}
+
+func (exclusions syncExclusions) ignores(path string) bool {
+	path = filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+	if path == syncTimestampFileName {
+		return false
+	}
+	if exclusions.IgnoreBak && strings.EqualFold(filepath.Ext(path), ".bak") {
+		return true
+	}
+	for _, excluded := range exclusions.Paths {
+		if path == filepath.ToSlash(filepath.Clean(filepath.FromSlash(excluded))) {
+			return true
+		}
+	}
+	return false
+}
+
 func automaticSavedVariablesAction(gamePath, repoPath string, maxFileSize int64) (automaticSyncAction, error) {
-	gameFiles, err := savedVariableVersionsOnDisk(gamePath, maxFileSize)
+	return automaticSavedVariablesActionWithExclusions(gamePath, repoPath, maxFileSize, syncExclusions{})
+}
+
+func automaticSavedVariablesActionWithExclusions(gamePath, repoPath string, maxFileSize int64, exclusions syncExclusions) (automaticSyncAction, error) {
+	localTimestamp, hasLocalTimestamp, err := readSyncTimestamp(gamePath)
+	if err != nil {
+		return "", err
+	}
+	repositoryTimestamp, hasRepositoryTimestamp, err := readSyncTimestamp(repoPath)
+	if err != nil {
+		return "", err
+	}
+	if hasRepositoryTimestamp && (!hasLocalTimestamp || repositoryTimestamp.After(localTimestamp)) {
+		localTimestamp = repositoryTimestamp
+		hasLocalTimestamp = true
+	}
+	gameFiles, err := savedVariableVersionsOnDiskWithExclusions(gamePath, maxFileSize, exclusions)
 	if err != nil {
 		return "", err
 	}
@@ -60,18 +95,33 @@ func automaticSavedVariablesAction(gamePath, repoPath string, maxFileSize int64)
 	if err != nil {
 		return "", err
 	}
+	cloudTimestamp, hasCloudTimestamp, err := syncTimestampInCommit(cloudCommit)
+	if err != nil {
+		return "", err
+	}
+	if hasLocalTimestamp || hasCloudTimestamp {
+		if !hasCloudTimestamp || (hasLocalTimestamp && localTimestamp.After(cloudTimestamp)) {
+			return autoSyncPush, nil
+		}
+		if !hasLocalTimestamp || cloudTimestamp.After(localTimestamp) {
+			return autoSyncPull, nil
+		}
+	}
 	baseCommits, err := localCommit.MergeBase(cloudCommit)
 	if err != nil {
+		if isShallowHistoryGap(err) {
+			return autoSyncConflict, nil
+		}
 		return "", err
 	}
 	if len(baseCommits) == 0 {
 		return autoSyncConflict, nil
 	}
-	baseFiles, err := savedVariableVersionsInCommit(baseCommits[0], maxFileSize)
+	baseFiles, err := savedVariableVersionsInCommitWithExclusions(baseCommits[0], maxFileSize, exclusions)
 	if err != nil {
 		return "", err
 	}
-	cloudFiles, err := savedVariableVersionsInCommit(cloudCommit, maxFileSize)
+	cloudFiles, err := savedVariableVersionsInCommitWithExclusions(cloudCommit, maxFileSize, exclusions)
 	if err != nil {
 		return "", err
 	}
@@ -103,6 +153,9 @@ func automaticSavedVariablesAction(gamePath, repoPath string, maxFileSize int64)
 		case localChanged && cloudChanged && existsLocally && existsInCloud:
 			cloudTime, err := lastCommitTimeForPath(repo, remoteRef.Hash(), path)
 			if err != nil {
+				if isShallowHistoryGap(err) {
+					return autoSyncConflict, nil
+				}
 				return "", err
 			}
 			localTime := local.modified.Truncate(time.Second)
@@ -119,6 +172,9 @@ func automaticSavedVariablesAction(gamePath, repoPath string, maxFileSize int64)
 		direction = fileDirection
 	}
 	if direction == "" {
+		if !hasLocalTimestamp && !hasCloudTimestamp {
+			return autoSyncPush, nil
+		}
 		return autoSyncAlreadySynced, nil
 	}
 	return direction, nil
@@ -129,6 +185,10 @@ func sameVersion(first savedVariableVersion, firstExists bool, second savedVaria
 }
 
 func savedVariableVersionsOnDisk(root string, maxFileSize int64) (map[string]savedVariableVersion, error) {
+	return savedVariableVersionsOnDiskWithExclusions(root, maxFileSize, syncExclusions{})
+}
+
+func savedVariableVersionsOnDiskWithExclusions(root string, maxFileSize int64, exclusions syncExclusions) (map[string]savedVariableVersion, error) {
 	if err := rejectUnsafePathComponents(root); err != nil {
 		return nil, err
 	}
@@ -148,6 +208,9 @@ func savedVariableVersionsOnDisk(root string, maxFileSize int64) (map[string]sav
 			return filepath.SkipDir
 		}
 		if relative == "." || !info.Mode().IsRegular() {
+			return nil
+		}
+		if relative == syncTimestampFileName || exclusions.ignores(relative) {
 			return nil
 		}
 		if isRepositoryMetadataPath(relative) {
@@ -175,6 +238,10 @@ func savedVariableVersionsOnDisk(root string, maxFileSize int64) (map[string]sav
 }
 
 func savedVariableVersionsInCommit(commit *object.Commit, maxFileSize int64) (map[string]savedVariableVersion, error) {
+	return savedVariableVersionsInCommitWithExclusions(commit, maxFileSize, syncExclusions{})
+}
+
+func savedVariableVersionsInCommitWithExclusions(commit *object.Commit, maxFileSize int64, exclusions syncExclusions) (map[string]savedVariableVersion, error) {
 	tree, err := commit.Tree()
 	if err != nil {
 		return nil, err
@@ -192,6 +259,9 @@ func savedVariableVersionsInCommit(commit *object.Commit, maxFileSize int64) (ma
 			return nil, err
 		}
 		if file.Name == "" {
+			continue
+		}
+		if filepath.ToSlash(file.Name) == syncTimestampFileName || exclusions.ignores(file.Name) {
 			continue
 		}
 		if isRepositoryMetadataPath(file.Name) {
@@ -362,6 +432,10 @@ func securePathUnder(root, relativePath string) (string, error) {
 }
 
 func copySavedVariablesFiles(sourceRoot, destinationRoot string, maxFileSize int64) error {
+	return copySavedVariablesFilesWithExclusions(sourceRoot, destinationRoot, maxFileSize, syncExclusions{})
+}
+
+func copySavedVariablesFilesWithExclusions(sourceRoot, destinationRoot string, maxFileSize int64, exclusions syncExclusions) error {
 	if err := rejectUnsafePathComponents(sourceRoot); err != nil {
 		return err
 	}
@@ -403,6 +477,9 @@ func copySavedVariablesFiles(sourceRoot, destinationRoot string, maxFileSize int
 		if relative == "." {
 			return nil
 		}
+		if exclusions.ignores(relative) {
+			return nil
+		}
 		if isRepositoryMetadataPath(relative) {
 			return nil
 		}
@@ -427,6 +504,10 @@ func copySavedVariablesFiles(sourceRoot, destinationRoot string, maxFileSize int
 }
 
 func listSavedVariablesFiles(root string) ([]string, error) {
+	return listSavedVariablesFilesWithExclusions(root, syncExclusions{})
+}
+
+func listSavedVariablesFilesWithExclusions(root string, exclusions syncExclusions) ([]string, error) {
 	var paths []string
 	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -445,6 +526,9 @@ func listSavedVariablesFiles(root string) ([]string, error) {
 		if relative == "." || !info.Mode().IsRegular() {
 			return nil
 		}
+		if exclusions.ignores(relative) {
+			return nil
+		}
 		if isRepositoryMetadataPath(relative) {
 			return nil
 		}
@@ -458,6 +542,10 @@ func listSavedVariablesFiles(root string) ([]string, error) {
 }
 
 func savedVariablesFileSizes(root string, maxFileSize int64) (int64, []OversizedFile, error) {
+	return savedVariablesFileSizesWithExclusions(root, maxFileSize, syncExclusions{})
+}
+
+func savedVariablesFileSizesWithExclusions(root string, maxFileSize int64, exclusions syncExclusions) (int64, []OversizedFile, error) {
 	var total int64
 	var oversized []OversizedFile
 	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
@@ -477,6 +565,9 @@ func savedVariablesFileSizes(root string, maxFileSize int64) (int64, []Oversized
 		if relative == "." || !info.Mode().IsRegular() {
 			return nil
 		}
+		if exclusions.ignores(relative) {
+			return nil
+		}
 		if isRepositoryMetadataPath(relative) {
 			return nil
 		}
@@ -490,7 +581,38 @@ func savedVariablesFileSizes(root string, maxFileSize int64) (int64, []Oversized
 	return total, oversized, err
 }
 
+func largeSyncFiles(root string, maxFileSize int64) ([]OversizedFile, error) {
+	var files []OversizedFile
+	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) {
+			return fmt.Errorf("symbolic link is not allowed: %q", filePath)
+		}
+		relative, err := savedVariablesRelativePath(root, filePath)
+		if err != nil {
+			return err
+		}
+		if relative == ".git" && info.IsDir() {
+			return filepath.SkipDir
+		}
+		if relative == "." || !info.Mode().IsRegular() || isRepositoryMetadataPath(relative) || relative == syncTimestampFileName {
+			return nil
+		}
+		if info.Size() > maxFileSize {
+			files = append(files, OversizedFile{Path: relative, Size: info.Size()})
+		}
+		return nil
+	})
+	return files, err
+}
+
 func copyTrackedSavedVariables(sourceRoot, destinationRoot string, maxFileSize int64) error {
+	return copyTrackedSavedVariablesWithExclusions(sourceRoot, destinationRoot, maxFileSize, syncExclusions{})
+}
+
+func copyTrackedSavedVariablesWithExclusions(sourceRoot, destinationRoot string, maxFileSize int64, exclusions syncExclusions) error {
 	repo, err := git.PlainOpen(sourceRoot)
 	if err != nil {
 		return err
@@ -519,6 +641,9 @@ func copyTrackedSavedVariables(sourceRoot, destinationRoot string, maxFileSize i
 			return err
 		}
 		if file.Name == "" {
+			continue
+		}
+		if exclusions.ignores(file.Name) {
 			continue
 		}
 		if isRepositoryMetadataPath(file.Name) {
@@ -564,12 +689,19 @@ func copyTrackedSavedVariables(sourceRoot, destinationRoot string, maxFileSize i
 }
 
 func trackedRepositoryFiles(repoPath string, maxFileSize int64) ([]string, error) {
+	return trackedRepositoryFilesWithExclusions(repoPath, maxFileSize, syncExclusions{})
+}
+
+func trackedRepositoryFilesWithExclusions(repoPath string, maxFileSize int64, exclusions syncExclusions) ([]string, error) {
 	repo, err := git.PlainOpen(repoPath)
 	if err != nil {
 		return nil, err
 	}
 	head, err := repo.Head()
 	if err != nil {
+		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+			return []string{}, nil
+		}
 		return nil, err
 	}
 	commit, err := repo.CommitObject(head.Hash())
@@ -592,6 +724,9 @@ func trackedRepositoryFiles(repoPath string, maxFileSize int64) ([]string, error
 		if err != nil {
 			return nil, err
 		}
+		if exclusions.ignores(file.Name) {
+			continue
+		}
 		if !file.Mode.IsRegular() {
 			return nil, fmt.Errorf("repository contains a non-regular file: %q", file.Name)
 		}
@@ -607,7 +742,11 @@ func trackedRepositoryFiles(repoPath string, maxFileSize int64) ([]string, error
 }
 
 func removeTrackedFilesMissingFromSource(sourceRoot, repoPath string, maxFileSize int64) error {
-	paths, err := trackedRepositoryFiles(repoPath, maxFileSize)
+	return removeTrackedFilesMissingFromSourceWithExclusions(sourceRoot, repoPath, maxFileSize, syncExclusions{})
+}
+
+func removeTrackedFilesMissingFromSourceWithExclusions(sourceRoot, repoPath string, maxFileSize int64, exclusions syncExclusions) error {
+	paths, err := trackedRepositoryFilesWithExclusions(repoPath, maxFileSize, exclusions)
 	if err != nil {
 		return err
 	}
@@ -636,7 +775,11 @@ func removeTrackedFilesMissingFromSource(sourceRoot, repoPath string, maxFileSiz
 }
 
 func removeTrackedFilesDeletedFromRepository(destinationRoot, repoPath string, previousPaths []string, maxFileSize int64) error {
-	currentPaths, err := trackedRepositoryFiles(repoPath, maxFileSize)
+	return removeTrackedFilesDeletedFromRepositoryWithExclusions(destinationRoot, repoPath, previousPaths, maxFileSize, syncExclusions{})
+}
+
+func removeTrackedFilesDeletedFromRepositoryWithExclusions(destinationRoot, repoPath string, previousPaths []string, maxFileSize int64, exclusions syncExclusions) error {
+	currentPaths, err := trackedRepositoryFilesWithExclusions(repoPath, maxFileSize, exclusions)
 	if err != nil {
 		return err
 	}
@@ -645,6 +788,9 @@ func removeTrackedFilesDeletedFromRepository(destinationRoot, repoPath string, p
 		current[path] = struct{}{}
 	}
 	for _, path := range previousPaths {
+		if exclusions.ignores(path) {
+			continue
+		}
 		if _, exists := current[path]; exists {
 			continue
 		}

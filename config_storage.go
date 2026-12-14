@@ -11,15 +11,17 @@ import (
 )
 
 type storedConfig struct {
-	GamePath       string `json:"game_path"`
-	RepoURL        string `json:"repo_url"`
-	GitHubToken    string `json:"github_token,omitempty"`
-	EncryptedToken string `json:"github_token_encrypted,omitempty"`
-	StartMinimized bool   `json:"start_minimized"`
-	AutoSync       bool   `json:"auto_sync"`
-	Autostart      bool   `json:"autostart"`
-	LastSyncTime   string `json:"last_sync_time,omitempty"`
-	LastSyncStatus string `json:"last_sync_status,omitempty"`
+	GamePath       string   `json:"game_path"`
+	RepoURL        string   `json:"repo_url"`
+	GitHubToken    string   `json:"github_token,omitempty"`
+	EncryptedToken string   `json:"github_token_encrypted,omitempty"`
+	StartMinimized bool     `json:"start_minimized"`
+	AutoSync       bool     `json:"auto_sync"`
+	Autostart      bool     `json:"autostart"`
+	LastSyncTime   string   `json:"last_sync_time,omitempty"`
+	LastSyncStatus string   `json:"last_sync_status,omitempty"`
+	ExcludedFiles  []string `json:"excluded_files,omitempty"`
+	IgnoreBak      bool     `json:"ignore_bak,omitempty"`
 }
 
 func getConfigPath() (string, error) {
@@ -113,6 +115,8 @@ func decodeConfig(data []byte, unprotect func(string) (string, error), allowLega
 		Autostart:      stored.Autostart,
 		LastSyncTime:   stored.LastSyncTime,
 		LastSyncStatus: stored.LastSyncStatus,
+		ExcludedFiles:  append([]string(nil), stored.ExcludedFiles...),
+		IgnoreBak:      stored.IgnoreBak,
 	}, nil
 }
 
@@ -150,6 +154,8 @@ func marshalConfig(config *Config, protect func(string) (string, error)) ([]byte
 		Autostart:      config.Autostart,
 		LastSyncTime:   config.LastSyncTime,
 		LastSyncStatus: config.LastSyncStatus,
+		ExcludedFiles:  append([]string(nil), config.ExcludedFiles...),
+		IgnoreBak:      config.IgnoreBak,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("encode configuration: %w", err)

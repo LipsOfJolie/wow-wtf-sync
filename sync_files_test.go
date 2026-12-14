@@ -136,6 +136,97 @@ func TestCopySavedVariablesSkipsLargeFilesAndPreservesExistingCopy(t *testing.T)
 	}
 }
 
+func TestCopySavedVariablesHonorsSelectedAndBakExclusions(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	for path, contents := range map[string]string{
+		"selected.lua": "new selected",
+		"settings.bak": "new backup",
+		"ordinary.lua": "new ordinary",
+	} {
+		if err := os.WriteFile(filepath.Join(src, path), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, contents := range map[string]string{
+		"selected.lua": "keep selected",
+		"settings.bak": "keep backup",
+	} {
+		if err := os.WriteFile(filepath.Join(dst, path), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := copySavedVariablesFilesWithExclusions(src, dst, 100, syncExclusions{
+		Paths:     []string{"selected.lua"},
+		IgnoreBak: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"selected.lua": "keep selected",
+		"settings.bak": "keep backup",
+		"ordinary.lua": "new ordinary",
+	} {
+		contents, err := os.ReadFile(filepath.Join(dst, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(contents) != want {
+			t.Errorf("%s contents = %q, want %q", path, contents, want)
+		}
+	}
+}
+
+func TestRemoveTrackedFilesDeletedFromRepositoryPreservesIgnoredFiles(t *testing.T) {
+	destination := t.TempDir()
+	repoPath := t.TempDir()
+	repo, err := git.PlainInit(repoPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "README.md"), []byte("base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktree.Add("README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktree.Commit("base", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "test@example.com", When: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for path, contents := range map[string]string{
+		"ignored.bak": "keep backup",
+		"removed.lua": "remove this",
+	} {
+		if err := os.WriteFile(filepath.Join(destination, path), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := removeTrackedFilesDeletedFromRepositoryWithExclusions(
+		destination,
+		repoPath,
+		[]string{"ignored.bak", "removed.lua"},
+		80*1024*1024,
+		syncExclusions{IgnoreBak: true},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "ignored.bak")); err != nil {
+		t.Fatalf("ignored backup was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "removed.lua")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("non-ignored deleted file still exists; stat error = %v", err)
+	}
+}
+
 func TestSavedVariablesFileSizesIncludesSelectedFolderFiles(t *testing.T) {
 	dir := t.TempDir()
 	savedVariables := filepath.Join(dir, "Realm", "SavedVariables")
@@ -160,6 +251,34 @@ func TestSavedVariablesFileSizesIncludesSelectedFolderFiles(t *testing.T) {
 	}
 	if len(oversized) != 1 || filepath.Base(oversized[0].Path) != "large.lua" || oversized[0].Size != 11 {
 		t.Errorf("oversized files = %#v, want only large.lua at 11 bytes", oversized)
+	}
+}
+
+func TestLargeSyncFilesReturnsRelativePaths(t *testing.T) {
+	root := t.TempDir()
+	directory := filepath.Join(root, "Realm")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	threshold := int64(LargeFileThresholdMB) * 1024 * 1024
+	for name, size := range map[string]int64{
+		"exactly-5mb.dat": threshold,
+		"large.dat":       threshold + 1,
+	} {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := largeSyncFiles(root, threshold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Path != filepath.ToSlash(filepath.Join("Realm", "large.dat")) {
+		t.Fatalf("large files = %#v, want the relative path Realm/large.dat", files)
 	}
 }
 
@@ -335,7 +454,7 @@ func TestPullStopsBeforeNetworkWhenGitWorktreeIsDirty(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("uncommitted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := GitPull(repoPath, ""); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+	if err := GitPull(repoPath, "", false); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
 		t.Fatalf("GitPull error = %v, want dirty-worktree rejection", err)
 	}
 }
