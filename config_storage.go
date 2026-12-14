@@ -165,58 +165,14 @@ func marshalConfig(config *Config, protect func(string) (string, error)) ([]byte
 }
 
 func writeFileAtomically(path string, data []byte, mode os.FileMode) (returnErr error) {
-	if err := rejectUnsafePathComponents(filepath.Dir(path)); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tempPath := file.Name()
-	keepTemp := false
-	defer func() {
-		if !keepTemp {
-			if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				returnErr = errors.Join(returnErr, fmt.Errorf("remove temporary file: %w", err))
-			}
+	return writeAtomically(path, mode, false, func(writer io.Writer) error {
+		written, err := writer.Write(data)
+		if err != nil {
+			return err
 		}
-	}()
-
-	if err := file.Chmod(mode); err != nil {
-		closeErr := file.Close()
-		if closeErr != nil {
-			return errors.Join(err, closeErr)
+		if written != len(data) {
+			return io.ErrShortWrite
 		}
-		return err
-	}
-	written, err := file.Write(data)
-	if err != nil {
-		closeErr := file.Close()
-		if closeErr != nil {
-			return errors.Join(err, closeErr)
-		}
-		return err
-	}
-	if written != len(data) {
-		closeErr := file.Close()
-		return errors.Join(io.ErrShortWrite, closeErr)
-	}
-	if err := file.Sync(); err != nil {
-		closeErr := file.Close()
-		if closeErr != nil {
-			return errors.Join(err, closeErr)
-		}
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := replaceFileAtomically(tempPath, path); err != nil {
-		return err
-	}
-	keepTemp = true
-	return nil
+		return nil
+	})
 }

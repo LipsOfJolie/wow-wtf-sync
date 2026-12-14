@@ -20,6 +20,18 @@ type OversizedFile struct {
 	Size int64
 }
 
+type savedVariableFile struct {
+	path string
+}
+
+type savedVariablesManifest struct {
+	files       []savedVariableFile
+	directories []string
+	nonRegular  []string
+	totalSize   int64
+	oversized   []OversizedFile
+}
+
 type savedVariableVersion struct {
 	hash     [32]byte
 	modified time.Time
@@ -322,41 +334,20 @@ func savedVariablesRelativePath(root, path string) (string, error) {
 	return filepath.ToSlash(relative), nil
 }
 
-func isRepositoryMetadataPath(path string) bool {
-	if strings.Contains(filepath.ToSlash(path), "/") {
-		return false
+func scanSavedVariables(root string, maxFileSize int64, exclusions syncExclusions) (savedVariablesManifest, error) {
+	var manifest savedVariablesManifest
+	if err := rejectUnsafePathComponents(root); err != nil {
+		return manifest, err
 	}
-	switch strings.ToLower(path) {
-	case ".git", ".gitignore", "license", "license.txt", "readme.md":
-		return true
-	default:
-		return false
-	}
-}
-
-func savedVariablesDirectoriesHaveSameContents(first, second string, maxFileSize int64) (bool, error) {
-	firstFiles, err := savedVariablesFileHashes(first, maxFileSize)
+	rootInfo, err := os.Lstat(root)
 	if err != nil {
-		return false, err
+		return manifest, err
 	}
-	secondFiles, err := savedVariablesFileHashes(second, maxFileSize)
-	if err != nil {
-		return false, err
+	if rootInfo.Mode()&os.ModeSymlink != 0 || isReparsePoint(rootInfo) || !rootInfo.IsDir() {
+		return manifest, fmt.Errorf("selected folder is not a regular directory")
 	}
-	if len(firstFiles) != len(secondFiles) {
-		return false, nil
-	}
-	for path, hash := range firstFiles {
-		if secondFiles[path] != hash {
-			return false, nil
-		}
-	}
-	return true, nil
-}
 
-func savedVariablesFileHashes(root string, maxFileSize int64) (map[string][32]byte, error) {
-	files := make(map[string][32]byte)
-	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
+	err = filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -370,28 +361,38 @@ func savedVariablesFileHashes(root string, maxFileSize int64) (map[string][32]by
 		if relative == ".git" && info.IsDir() {
 			return filepath.SkipDir
 		}
-		if relative == "." || !info.Mode().IsRegular() {
+		if relative == "." || exclusions.ignores(relative) || isRepositoryMetadataPath(relative) {
+			return nil
+		}
+		if info.IsDir() {
+			manifest.directories = append(manifest.directories, relative)
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			manifest.nonRegular = append(manifest.nonRegular, filePath)
 			return nil
 		}
 		if maxFileSize > 0 && info.Size() > maxFileSize {
+			manifest.oversized = append(manifest.oversized, OversizedFile{Path: filePath, Size: info.Size()})
 			return nil
 		}
-		file, err := os.Open(filePath)
-		if err != nil {
-			return err
-		}
-		hash := sha256.New()
-		_, readErr := io.Copy(hash, file)
-		closeErr := file.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return err
-		}
-		var sum [32]byte
-		copy(sum[:], hash.Sum(nil))
-		files[relative] = sum
+		manifest.files = append(manifest.files, savedVariableFile{path: relative})
+		manifest.totalSize += info.Size()
 		return nil
 	})
-	return files, err
+	return manifest, err
+}
+
+func isRepositoryMetadataPath(path string) bool {
+	if strings.Contains(filepath.ToSlash(path), "/") {
+		return false
+	}
+	switch strings.ToLower(path) {
+	case ".git", ".gitignore", "license", "license.txt", "readme.md":
+		return true
+	default:
+		return false
+	}
 }
 
 func securePathUnder(root, relativePath string) (string, error) {
@@ -436,18 +437,16 @@ func copySavedVariablesFiles(sourceRoot, destinationRoot string, maxFileSize int
 }
 
 func copySavedVariablesFilesWithExclusions(sourceRoot, destinationRoot string, maxFileSize int64, exclusions syncExclusions) error {
-	if err := rejectUnsafePathComponents(sourceRoot); err != nil {
-		return err
-	}
-	if err := rejectUnsafePathComponents(destinationRoot); err != nil {
-		return err
-	}
-	sourceInfo, err := os.Lstat(sourceRoot)
+	manifest, err := scanSavedVariables(sourceRoot, maxFileSize, exclusions)
 	if err != nil {
 		return err
 	}
-	if sourceInfo.Mode()&os.ModeSymlink != 0 || isReparsePoint(sourceInfo) || !sourceInfo.IsDir() {
-		return fmt.Errorf("source is not a regular directory")
+	return copySavedVariablesManifest(sourceRoot, destinationRoot, maxFileSize, manifest)
+}
+
+func copySavedVariablesManifest(sourceRoot, destinationRoot string, maxFileSize int64, manifest savedVariablesManifest) error {
+	if err := rejectUnsafePathComponents(destinationRoot); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(destinationRoot, 0o700); err != nil {
 		return err
@@ -459,48 +458,45 @@ func copySavedVariablesFilesWithExclusions(sourceRoot, destinationRoot string, m
 	if destinationInfo.Mode()&os.ModeSymlink != 0 || isReparsePoint(destinationInfo) || !destinationInfo.IsDir() {
 		return fmt.Errorf("destination is not a regular directory")
 	}
-
-	return filepath.Walk(sourceRoot, func(sourcePath string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) {
-			return fmt.Errorf("symbolic link is not allowed: %q", sourcePath)
-		}
-		relative, err := savedVariablesRelativePath(sourceRoot, sourcePath)
+	if len(manifest.nonRegular) > 0 {
+		return fmt.Errorf("selected folder contains a non-regular file: %q", manifest.nonRegular[0])
+	}
+	for _, directory := range manifest.directories {
+		destinationPath, err := securePathUnder(destinationRoot, filepath.FromSlash(directory))
 		if err != nil {
 			return err
 		}
-		if relative == ".git" && info.IsDir() {
-			return filepath.SkipDir
+		if err := os.MkdirAll(destinationPath, 0o700); err != nil {
+			return err
 		}
-		if relative == "." {
-			return nil
-		}
-		if exclusions.ignores(relative) {
-			return nil
-		}
-		if isRepositoryMetadataPath(relative) {
-			return nil
-		}
-		destinationPath, err := securePathUnder(destinationRoot, filepath.FromSlash(relative))
+	}
+	for _, file := range manifest.files {
+		sourcePath, err := securePathUnder(sourceRoot, filepath.FromSlash(file.path))
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
-			return os.MkdirAll(destinationPath, 0o700)
+		info, err := os.Lstat(sourcePath)
+		if err != nil {
+			return err
 		}
-		if !info.Mode().IsRegular() {
+		if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) || !info.Mode().IsRegular() {
 			return fmt.Errorf("selected folder contains a non-regular file: %q", sourcePath)
 		}
 		if maxFileSize > 0 && info.Size() > maxFileSize {
-			return nil
+			continue
+		}
+		destinationPath, err := securePathUnder(destinationRoot, filepath.FromSlash(file.path))
+		if err != nil {
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(destinationPath), 0o700); err != nil {
 			return err
 		}
-		return CopyFile(sourcePath, destinationPath)
-	})
+		if err := CopyFile(sourcePath, destinationPath); err != nil {
+			return fmt.Errorf("copy selected-folder file %q: %w", file.path, err)
+		}
+	}
+	return nil
 }
 
 func listSavedVariablesFiles(root string) ([]string, error) {
@@ -508,37 +504,15 @@ func listSavedVariablesFiles(root string) ([]string, error) {
 }
 
 func listSavedVariablesFilesWithExclusions(root string, exclusions syncExclusions) ([]string, error) {
-	var paths []string
-	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) {
-			return fmt.Errorf("symbolic link is not allowed: %q", filePath)
-		}
-		relative, err := savedVariablesRelativePath(root, filePath)
-		if err != nil {
-			return err
-		}
-		if relative == ".git" && info.IsDir() {
-			return filepath.SkipDir
-		}
-		if relative == "." || !info.Mode().IsRegular() {
-			return nil
-		}
-		if exclusions.ignores(relative) {
-			return nil
-		}
-		if isRepositoryMetadataPath(relative) {
-			return nil
-		}
-		if info.Size() > int64(MaxPushFileSizeMB)*1024*1024 {
-			return nil
-		}
-		paths = append(paths, relative)
-		return nil
-	})
-	return paths, err
+	manifest, err := scanSavedVariables(root, int64(MaxPushFileSizeMB)*1024*1024, exclusions)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(manifest.files))
+	for index, file := range manifest.files {
+		paths[index] = file.path
+	}
+	return paths, nil
 }
 
 func savedVariablesFileSizes(root string, maxFileSize int64) (int64, []OversizedFile, error) {
@@ -546,39 +520,11 @@ func savedVariablesFileSizes(root string, maxFileSize int64) (int64, []Oversized
 }
 
 func savedVariablesFileSizesWithExclusions(root string, maxFileSize int64, exclusions syncExclusions) (int64, []OversizedFile, error) {
-	var total int64
-	var oversized []OversizedFile
-	err := filepath.Walk(root, func(filePath string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(info) {
-			return fmt.Errorf("symbolic link is not allowed: %q", filePath)
-		}
-		relative, err := savedVariablesRelativePath(root, filePath)
-		if err != nil {
-			return err
-		}
-		if relative == ".git" && info.IsDir() {
-			return filepath.SkipDir
-		}
-		if relative == "." || !info.Mode().IsRegular() {
-			return nil
-		}
-		if exclusions.ignores(relative) {
-			return nil
-		}
-		if isRepositoryMetadataPath(relative) {
-			return nil
-		}
-		if maxFileSize > 0 && info.Size() > maxFileSize {
-			oversized = append(oversized, OversizedFile{Path: filePath, Size: info.Size()})
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
-	return total, oversized, err
+	manifest, err := scanSavedVariables(root, maxFileSize, exclusions)
+	if err != nil {
+		return 0, nil, err
+	}
+	return manifest.totalSize, manifest.oversized, nil
 }
 
 func largeSyncFiles(root string, maxFileSize int64) ([]OversizedFile, error) {

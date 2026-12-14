@@ -13,81 +13,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-func TestDirectoriesHaveSameContentsIgnoresModificationTimes(t *testing.T) {
-	first := t.TempDir()
-	second := t.TempDir()
-	firstFile := filepath.Join(first, "nested", "settings.lua")
-	secondFile := filepath.Join(second, "nested", "settings.lua")
-	for _, path := range []string{firstFile, secondFile} {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("settings"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := os.Chtimes(firstFile, time.Unix(100, 0), time.Unix(100, 0)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(secondFile, time.Unix(200, 0), time.Unix(200, 0)); err != nil {
-		t.Fatal(err)
-	}
-
-	same, err := directoriesHaveSameContents(first, second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !same {
-		t.Fatal("directories with identical file contents should compare equal despite different timestamps")
-	}
-}
-
-func TestDirectoriesHaveSameContentsDetectsDifferences(t *testing.T) {
-	first := t.TempDir()
-	second := t.TempDir()
-	for root, contents := range map[string]string{first: "local", second: "cloud"} {
-		if err := os.WriteFile(filepath.Join(root, "settings.lua"), []byte(contents), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	same, err := directoriesHaveSameContents(first, second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if same {
-		t.Fatal("directories with different file contents should compare unequal")
-	}
-}
-
-func TestDirectoriesHaveSameContentsIgnoresRepositoryMetadata(t *testing.T) {
-	first := t.TempDir()
-	second := t.TempDir()
-	for _, root := range []string{first, second} {
-		if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("different metadata"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(first, "README.md"), []byte("first"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(second, "README.md"), []byte("second"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	same, err := directoriesHaveSameContents(first, second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !same {
-		t.Fatal("ignored files and .git metadata should not affect the comparison")
-	}
-}
-
 func TestCopySavedVariablesSkipsLargeFilesAndPreservesExistingCopy(t *testing.T) {
 	src := t.TempDir()
 	dst := t.TempDir()
@@ -133,6 +58,57 @@ func TestCopySavedVariablesSkipsLargeFilesAndPreservesExistingCopy(t *testing.T)
 	}
 	if contents, err := os.ReadFile(filepath.Join(dst, "other.lua")); err != nil || string(contents) != "unrelated" {
 		t.Errorf("file outside SavedVariables was not copied: contents=%q err=%v", contents, err)
+	}
+}
+
+func TestSavedVariablesManifestIsSharedAcrossPushPreflightAndCopy(t *testing.T) {
+	source := t.TempDir()
+	destination := t.TempDir()
+	for path, content := range map[string]string{
+		"nested/settings.lua": "sync",
+		"large.lua":           "oversized",
+		"selected.lua":        "excluded",
+		"settings.bak":        "backup",
+	} {
+		fullPath := filepath.Join(source, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manifest, err := scanSavedVariables(source, 4, syncExclusions{
+		Paths:     []string{"selected.lua"},
+		IgnoreBak: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.totalSize != 4 {
+		t.Errorf("manifest total size = %d, want 4", manifest.totalSize)
+	}
+	if len(manifest.files) != 1 || manifest.files[0].path != "nested/settings.lua" {
+		t.Errorf("manifest files = %#v, want nested/settings.lua only", manifest.files)
+	}
+	if len(manifest.oversized) != 1 || filepath.Base(manifest.oversized[0].Path) != "large.lua" {
+		t.Errorf("manifest oversized files = %#v, want large.lua only", manifest.oversized)
+	}
+
+	if err := os.WriteFile(filepath.Join(source, "added-after-scan.lua"), []byte("late"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copySavedVariablesManifest(source, destination, 4, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if contents, err := os.ReadFile(filepath.Join(destination, "nested", "settings.lua")); err != nil || string(contents) != "sync" {
+		t.Fatalf("copied snapshot file = %q, err = %v", contents, err)
+	}
+	for _, path := range []string{"large.lua", "selected.lua", "settings.bak", "added-after-scan.lua"} {
+		if _, err := os.Stat(filepath.Join(destination, path)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unexpected destination file %q; stat error = %v", path, err)
+		}
 	}
 }
 

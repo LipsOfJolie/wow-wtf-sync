@@ -242,47 +242,53 @@ const (
 	RepoStatusSynced     = "synced"
 )
 
-// Проверка валидности GitHub токена через API
-func CheckTokenValid(token string) bool {
+func CheckRepositoryAccess(repoURL, token string) error {
+	return CheckRepositoryAccessContext(context.Background(), repoURL, token)
+}
+
+func CheckRepositoryAccessContext(ctx context.Context, repoURL, token string) error {
 	if token == "" {
-		return false
+		return errors.New("GitHub token is empty")
 	}
-	req, err := http.NewRequest("GET", "https://api.github.com/user", nil)
+	apiURL, err := repositoryAccessAPIURL(repoURL)
 	if err != nil {
-		return false
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Authorization", "token "+token)
 	client := &http.Client{Timeout: 4 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return fmt.Errorf("check GitHub repository access: %w", err)
 	}
 	closeErr := resp.Body.Close()
-	return resp.StatusCode == http.StatusOK && closeErr == nil
+	if resp.StatusCode != http.StatusOK {
+		return errors.Join(fmt.Errorf("GitHub repository access check returned HTTP %d", resp.StatusCode), closeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close GitHub repository access response: %w", closeErr)
+	}
+	return nil
 }
 
-// Проверка существования репозитория через GitHub API
-func CheckRepoValid(repoURL string, token string) bool {
+func repositoryAccessAPIURL(repoURL string) (string, error) {
 	cleanURL, err := validateGitHubRepoURL(repoURL)
 	if err != nil {
-		return false
+		return "", err
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(cleanURL, "https://github.com/"), ".git"), "/")
-	apiURL := "https://api.github.com/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
-	req, err := http.NewRequest("GET", apiURL, nil)
+	parsed, err := url.Parse(cleanURL)
 	if err != nil {
-		return false
+		return "", fmt.Errorf("parse validated GitHub repository URL: %w", err)
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "token "+token)
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if len(parts) != 2 {
+		return "", errors.New("validated GitHub repository URL has an invalid path")
 	}
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	closeErr := resp.Body.Close()
-	return resp.StatusCode == http.StatusOK && closeErr == nil
+	repositoryName := strings.TrimSuffix(parts[1], ".git")
+	return "https://api.github.com/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(repositoryName), nil
 }
 
 // Получение или клонирование репозитория
