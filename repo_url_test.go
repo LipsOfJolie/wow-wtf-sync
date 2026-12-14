@@ -55,11 +55,26 @@ func TestInvalidRepositoryURLDoesNotSendTokenToServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if CheckRepoValid(server.URL+"/owner/repository", "sensitive-test-token") {
+	if err := CheckRepositoryAccess(server.URL+"/owner/repository", "sensitive-test-token"); err == nil {
 		t.Fatal("an HTTP URL should not be accepted as a GitHub repository")
 	}
 	if got := requests.Load(); got != 0 {
 		t.Fatalf("invalid repository URL triggered %d HTTP requests", got)
+	}
+}
+
+func TestRepositoryAccessAPIURLUsesNormalizedRepositoryPath(t *testing.T) {
+	for _, repoURL := range []string{
+		"https://github.com/owner/repository",
+		"https://github.com/owner/repository.git",
+	} {
+		got, err := repositoryAccessAPIURL(repoURL)
+		if err != nil {
+			t.Fatalf("repositoryAccessAPIURL(%q) error = %v", repoURL, err)
+		}
+		if want := "https://api.github.com/repos/owner/repository"; got != want {
+			t.Errorf("repositoryAccessAPIURL(%q) = %q, want %q", repoURL, got, want)
+		}
 	}
 }
 
