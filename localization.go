@@ -60,6 +60,8 @@ type uiText struct {
 	lastSyncLabel           string
 	lastCheckLabel          string
 	lastActivityNever       string
+	lastSyncNever           string
+	lastCheckNever          string
 	retryingConnection      string
 	processCheckError       string
 	syncFailed              string
@@ -150,6 +152,8 @@ func textForLanguage(language string) uiText {
 			lastSyncLabel:           "Последняя синхронизация: ",
 			lastCheckLabel:          "Последняя проверка: ",
 			lastActivityNever:       "Синхронизация и проверка еще не выполнялись",
+			lastSyncNever:           "Последняя синхронизация: не выполнялась",
+			lastCheckNever:          "Последняя проверка: не выполнялась",
 			retryingConnection:      "⏳ Таймаут GitHub. Повторная проверка через 2 минуты.",
 			processCheckError:       "❌ Не удалось проверить процесс игры: ",
 			syncFailed:              "❌ Ошибка синхронизации: ",
@@ -239,6 +243,8 @@ func textForLanguage(language string) uiText {
 		lastSyncLabel:           "Last synchronization: ",
 		lastCheckLabel:          "Last check: ",
 		lastActivityNever:       "No synchronization or check has been performed yet",
+		lastSyncNever:           "Last synchronization: never performed",
+		lastCheckNever:          "Last check: never performed",
 		retryingConnection:      "⏳ GitHub timed out. Retrying the connection in 2 minutes.",
 		processCheckError:       "❌ Could not check the game process: ",
 		syncFailed:              "❌ Synchronization failed: ",
