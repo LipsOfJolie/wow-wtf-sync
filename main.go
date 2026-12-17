@@ -25,16 +25,18 @@ import (
 )
 
 type Config struct {
-	GamePath       string   `json:"game_path"`
-	RepoURL        string   `json:"repo_url"`
-	GitHubToken    string   `json:"github_token"`
-	StartMinimized bool     `json:"start_minimized"`
-	AutoSync       bool     `json:"auto_sync"`
-	Autostart      bool     `json:"autostart"`
-	LastSyncTime   string   `json:"last_sync_time,omitempty"`
-	LastSyncStatus string   `json:"last_sync_status,omitempty"`
-	ExcludedFiles  []string `json:"excluded_files,omitempty"`
-	IgnoreBak      bool     `json:"ignore_bak,omitempty"`
+	GamePath        string   `json:"game_path"`
+	RepoURL         string   `json:"repo_url"`
+	GitHubToken     string   `json:"github_token"`
+	StartMinimized  bool     `json:"start_minimized"`
+	AutoSync        bool     `json:"auto_sync"`
+	Autostart       bool     `json:"autostart"`
+	LastSyncTime    string   `json:"last_sync_time,omitempty"`
+	LastSyncStatus  string   `json:"last_sync_status,omitempty"`
+	LastCheckTime   string   `json:"last_check_time,omitempty"`
+	LastCheckStatus string   `json:"last_check_status,omitempty"`
+	ExcludedFiles   []string `json:"excluded_files,omitempty"`
+	IgnoreBak       bool     `json:"ignore_bak,omitempty"`
 }
 
 const ConfigFileName = "config.json"
@@ -125,6 +127,8 @@ func main() {
 	connectionLabel := widget.NewLabel(text.connectionChecking)
 	statusLabel := widget.NewLabel(formatStatusWithHistory(
 		text.setupInstructions,
+		config.LastCheckTime,
+		config.LastCheckStatus,
 		config.LastSyncTime,
 		config.LastSyncStatus,
 		text,
@@ -141,7 +145,7 @@ func main() {
 	setStatus := func(status string) {
 		fyne.Do(func() {
 			cfg := getConfig()
-			statusLabel.SetText(formatStatusWithHistory(status, cfg.LastSyncTime, cfg.LastSyncStatus, text))
+			statusLabel.SetText(formatStatusWithHistory(status, cfg.LastCheckTime, cfg.LastCheckStatus, cfg.LastSyncTime, cfg.LastSyncStatus, text))
 		})
 	}
 	setProgress := func(value float64, visible bool) {
@@ -166,19 +170,37 @@ func main() {
 			}
 		})
 	}
-	recordStatus := func(status string) {
+	recordCheckStatus := func(status string) {
 		now := time.Now()
 		configMu.Lock()
-		config.LastSyncTime = now.Format(time.RFC3339)
-		config.LastSyncStatus = status
+		config.LastCheckTime = now.Format(time.RFC3339)
+		config.LastCheckStatus = status
 		saveErr := saveConfig(config)
 		savedConfig := *config
 		configMu.Unlock()
 
 		fyne.Do(func() {
-			statusLabel.SetText(formatStatusWithHistory(status, savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
+			statusLabel.SetText(formatStatusWithHistory(status, savedConfig.LastCheckTime, savedConfig.LastCheckStatus, savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
 			if saveErr != nil {
-				statusLabel.SetText(formatStatusWithHistory(text.saveError+saveErr.Error(), savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
+				statusLabel.SetText(formatStatusWithHistory(text.saveError+saveErr.Error(), savedConfig.LastCheckTime, savedConfig.LastCheckStatus, savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
+			}
+		})
+	}
+	recordSyncStatus := func(status string) {
+		now := time.Now()
+		configMu.Lock()
+		config.LastSyncTime = now.Format(time.RFC3339)
+		config.LastSyncStatus = status
+		config.LastCheckTime = now.Format(time.RFC3339)
+		config.LastCheckStatus = text.statusSynced
+		saveErr := saveConfig(config)
+		savedConfig := *config
+		configMu.Unlock()
+
+		fyne.Do(func() {
+			statusLabel.SetText(formatStatusWithHistory(status, savedConfig.LastCheckTime, savedConfig.LastCheckStatus, savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
+			if saveErr != nil {
+				statusLabel.SetText(formatStatusWithHistory(text.saveError+saveErr.Error(), savedConfig.LastCheckTime, savedConfig.LastCheckStatus, savedConfig.LastSyncTime, savedConfig.LastSyncStatus, text))
 			}
 		})
 	}
@@ -196,7 +218,7 @@ func main() {
 	refreshTrayStatus := func() {
 		fyne.Do(func() {
 			cfg := getConfig()
-			trayStatusItem.Label = formatLastSync(cfg.LastSyncTime, cfg.LastSyncStatus, text)
+			trayStatusItem.Label = formatStatusSummary(cfg.LastCheckTime, cfg.LastCheckStatus, cfg.LastSyncTime, cfg.LastSyncStatus, text)
 			trayMenu.Refresh()
 		})
 	}
@@ -222,10 +244,23 @@ func main() {
 			setStatus(resultText)
 		}
 		if err == nil {
-			recordStatus(resultText)
+			if action == "push" || action == "pull" {
+				recordSyncStatus(resultText)
+			} else {
+				recordCheckStatus(resultText)
+			}
+			refreshTrayStatus()
+		} else {
+			recordCheckStatus(resultText)
 			refreshTrayStatus()
 		}
-		myApp.SendNotification(fyne.NewNotification("WoWWTFSync", notification))
+		if err != nil {
+			cfg := getConfig()
+			myApp.SendNotification(fyne.NewNotification("WoWWTFSync", notification+"\n"+formatStatusSummary(cfg.LastCheckTime, cfg.LastCheckStatus, cfg.LastSyncTime, cfg.LastSyncStatus, text)))
+		} else {
+			cfg := getConfig()
+			myApp.SendNotification(fyne.NewNotification("WoWWTFSync", formatStatusSummary(cfg.LastCheckTime, cfg.LastCheckStatus, cfg.LastSyncTime, cfg.LastSyncStatus, text)))
+		}
 	}
 
 	// All repository operations use the same lock because the worktree is shared.
@@ -358,7 +393,7 @@ func main() {
 				}
 				if status != "" {
 					cfg := getConfig()
-					statusLabel.SetText(formatStatusWithHistory(status, cfg.LastSyncTime, cfg.LastSyncStatus, text))
+					statusLabel.SetText(formatStatusWithHistory(status, cfg.LastCheckTime, cfg.LastCheckStatus, cfg.LastSyncTime, cfg.LastSyncStatus, text))
 				}
 			})
 		}
@@ -460,16 +495,16 @@ func main() {
 			}
 			switch st {
 			case RepoStatusCloudNewer:
-				recordStatus(text.statusCloudNewer)
+				recordCheckStatus(text.statusCloudNewer)
 				refreshTrayStatus()
 			case RepoStatusLocalNewer:
-				recordStatus(text.statusLocalNewer)
+				recordCheckStatus(text.statusLocalNewer)
 				refreshTrayStatus()
 			case RepoStatusConflict:
-				recordStatus(text.statusConflict)
+				recordCheckStatus(text.statusConflict)
 				refreshTrayStatus()
 			case RepoStatusSynced:
-				recordStatus(text.statusSynced)
+				recordCheckStatus(text.statusSynced)
 				refreshTrayStatus()
 			}
 		}()
@@ -784,7 +819,7 @@ func main() {
 			setStatus(text.openRepoError + err.Error())
 		}
 	})
-	trayStatusItem = fyne.NewMenuItem(formatLastSync(config.LastSyncTime, config.LastSyncStatus, text), nil)
+	trayStatusItem = fyne.NewMenuItem(formatStatusSummary(config.LastCheckTime, config.LastCheckStatus, config.LastSyncTime, config.LastSyncStatus, text), nil)
 	trayStatusItem.Disabled = true
 	quitMenuItem := fyne.NewMenuItem(text.quit, myApp.Quit)
 	quitMenuItem.IsQuit = true
@@ -899,26 +934,34 @@ func autoSyncMenuLabel(enabled bool, label string) string {
 
 func formatLastSync(timestamp, status string, text uiText) string {
 	if timestamp == "" || status == "" {
-		return text.lastActivityNever
-	}
-	activityLabel := text.lastCheckLabel
-	switch status {
-	case text.lastPushSuccess, text.lastPullSuccess, "Успешный Push", "Успешный Pull", "Successful Push", "Successful Pull":
-		activityLabel = text.lastSyncLabel
+		return text.lastSyncNever
 	}
 	parsed, err := time.Parse(time.RFC3339, timestamp)
 	if err != nil {
-		return fmt.Sprintf("%s. %s%s", status, activityLabel, timestamp)
+		return text.lastSyncLabel + status + " " + timestamp
 	}
-	return fmt.Sprintf("%s. %s%s", status, activityLabel, parsed.Local().Format("02.01.2006 15:04"))
+	return text.lastSyncLabel + status + " " + parsed.Local().Format("02.01.2006 15:04")
 }
 
-func formatStatusWithHistory(status, timestamp, lastStatus string, text uiText) string {
-	if status == lastStatus && timestamp != "" {
-		return formatLastSync(timestamp, lastStatus, text)
+func formatStatusSummary(checkTimestamp, checkStatus, syncTimestamp, syncStatus string, text uiText) string {
+	checkLine := text.lastCheckNever
+	if checkTimestamp != "" {
+		parsed, err := time.Parse(time.RFC3339, checkTimestamp)
+		if err != nil {
+			checkLine = text.lastCheckLabel + checkTimestamp
+		} else {
+			checkLine = text.lastCheckLabel + parsed.Local().Format("02.01.2006 15:04")
+		}
 	}
-	if timestamp == "" || lastStatus == "" {
-		return status + "\n" + text.lastActivityNever
+	return checkLine + "\n" + formatLastSync(syncTimestamp, syncStatus, text)
+}
+
+func formatStatusWithHistory(status, checkTimestamp, checkStatus, syncTimestamp, syncStatus string, text uiText) string {
+	if status == checkStatus && checkTimestamp != "" {
+		return formatStatusSummary(checkTimestamp, checkStatus, syncTimestamp, syncStatus, text)
 	}
-	return status + "\n" + formatLastSync(timestamp, lastStatus, text)
+	if status == syncStatus && syncTimestamp != "" {
+		return formatStatusSummary(checkTimestamp, checkStatus, syncTimestamp, syncStatus, text)
+	}
+	return status + "\n" + formatStatusSummary(checkTimestamp, checkStatus, syncTimestamp, syncStatus, text)
 }

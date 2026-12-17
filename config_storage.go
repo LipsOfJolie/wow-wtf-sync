@@ -11,17 +11,19 @@ import (
 )
 
 type storedConfig struct {
-	GamePath       string   `json:"game_path"`
-	RepoURL        string   `json:"repo_url"`
-	GitHubToken    string   `json:"github_token,omitempty"`
-	EncryptedToken string   `json:"github_token_encrypted,omitempty"`
-	StartMinimized bool     `json:"start_minimized"`
-	AutoSync       bool     `json:"auto_sync"`
-	Autostart      bool     `json:"autostart"`
-	LastSyncTime   string   `json:"last_sync_time,omitempty"`
-	LastSyncStatus string   `json:"last_sync_status,omitempty"`
-	ExcludedFiles  []string `json:"excluded_files,omitempty"`
-	IgnoreBak      bool     `json:"ignore_bak,omitempty"`
+	GamePath        string   `json:"game_path"`
+	RepoURL         string   `json:"repo_url"`
+	GitHubToken     string   `json:"github_token,omitempty"`
+	EncryptedToken  string   `json:"github_token_encrypted,omitempty"`
+	StartMinimized  bool     `json:"start_minimized"`
+	AutoSync        bool     `json:"auto_sync"`
+	Autostart       bool     `json:"autostart"`
+	LastSyncTime    string   `json:"last_sync_time,omitempty"`
+	LastSyncStatus  string   `json:"last_sync_status,omitempty"`
+	LastCheckTime   string   `json:"last_check_time,omitempty"`
+	LastCheckStatus string   `json:"last_check_status,omitempty"`
+	ExcludedFiles   []string `json:"excluded_files,omitempty"`
+	IgnoreBak       bool     `json:"ignore_bak,omitempty"`
 }
 
 func getConfigPath() (string, error) {
@@ -106,17 +108,38 @@ func decodeConfig(data []byte, unprotect func(string) (string, error), allowLega
 	} else if token != "" && !allowLegacyToken {
 		return nil, errors.New("configuration contains an unencrypted GitHub token")
 	}
+	lastCheckTime := stored.LastCheckTime
+	lastCheckStatus := stored.LastCheckStatus
+	if lastCheckTime == "" && stored.LastSyncTime != "" {
+		lastCheckTime = stored.LastSyncTime
+		lastCheckStatus = stored.LastSyncStatus
+		if stored.LastSyncStatus == "Успешный Push" || stored.LastSyncStatus == "Успешный Pull" ||
+			stored.LastSyncStatus == "Successful Push" || stored.LastSyncStatus == "Successful Pull" ||
+			stored.LastSyncStatus == "Push" || stored.LastSyncStatus == "Pull" {
+			lastCheckStatus = ""
+		}
+	}
+	syncTime := stored.LastSyncTime
+	syncStatus := stored.LastSyncStatus
+	if syncStatus == "Проверка завершена: синхронизация не потребовалась" ||
+		syncStatus == "Check complete: no synchronization was needed" ||
+		syncStatus == "" {
+		syncTime = ""
+		syncStatus = ""
+	}
 	return &Config{
-		GamePath:       stored.GamePath,
-		RepoURL:        stored.RepoURL,
-		GitHubToken:    token,
-		StartMinimized: stored.StartMinimized,
-		AutoSync:       stored.AutoSync,
-		Autostart:      stored.Autostart,
-		LastSyncTime:   stored.LastSyncTime,
-		LastSyncStatus: stored.LastSyncStatus,
-		ExcludedFiles:  append([]string(nil), stored.ExcludedFiles...),
-		IgnoreBak:      stored.IgnoreBak,
+		GamePath:        stored.GamePath,
+		RepoURL:         stored.RepoURL,
+		GitHubToken:     token,
+		StartMinimized:  stored.StartMinimized,
+		AutoSync:        stored.AutoSync,
+		Autostart:       stored.Autostart,
+		LastSyncTime:    syncTime,
+		LastSyncStatus:  syncStatus,
+		LastCheckTime:   lastCheckTime,
+		LastCheckStatus: lastCheckStatus,
+		ExcludedFiles:   append([]string(nil), stored.ExcludedFiles...),
+		IgnoreBak:       stored.IgnoreBak,
 	}, nil
 }
 
@@ -146,16 +169,18 @@ func marshalConfig(config *Config, protect func(string) (string, error)) ([]byte
 	}
 
 	data, err := json.MarshalIndent(storedConfig{
-		GamePath:       config.GamePath,
-		RepoURL:        config.RepoURL,
-		EncryptedToken: encryptedToken,
-		StartMinimized: config.StartMinimized,
-		AutoSync:       config.AutoSync,
-		Autostart:      config.Autostart,
-		LastSyncTime:   config.LastSyncTime,
-		LastSyncStatus: config.LastSyncStatus,
-		ExcludedFiles:  append([]string(nil), config.ExcludedFiles...),
-		IgnoreBak:      config.IgnoreBak,
+		GamePath:        config.GamePath,
+		RepoURL:         config.RepoURL,
+		EncryptedToken:  encryptedToken,
+		StartMinimized:  config.StartMinimized,
+		AutoSync:        config.AutoSync,
+		Autostart:       config.Autostart,
+		LastSyncTime:    config.LastSyncTime,
+		LastSyncStatus:  config.LastSyncStatus,
+		LastCheckTime:   config.LastCheckTime,
+		LastCheckStatus: config.LastCheckStatus,
+		ExcludedFiles:   append([]string(nil), config.ExcludedFiles...),
+		IgnoreBak:       config.IgnoreBak,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("encode configuration: %w", err)
